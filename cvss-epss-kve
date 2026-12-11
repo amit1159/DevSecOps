@@ -1,0 +1,534 @@
+pipeline {
+  agent any
+
+  parameters {
+    string(name: 'QA_BASE_URL', defaultValue: 'https://devn.dfos.co/dev-dfos/new-version', description: 'Approved QA target only')
+    string(name: 'ZAP_LOGIN_URL', defaultValue: 'https://devn.dfos.co/dev-dfos/new-version/login', description: 'Set actual login page URL')
+    string(name: 'ZAP_LOGIN_REQUEST_URL', defaultValue: 'https://devn.dfos.co/dev-dfos/new-version/login', description: 'Set actual login POST URL')
+    string(name: 'ZAP_LOGIN_REQUEST_BODY', defaultValue: 'username={%username%}&password={%password%}', description: 'Adjust actual form field names and CSRF fields')
+    string(name: 'ZAP_LOGGED_IN_REGEX', defaultValue: 'Logout|Sign out|Dashboard', description: 'Adjust to indicator present after successful login')
+    string(name: 'ZAP_LOGGED_OUT_REGEX', defaultValue: 'Login|Sign in', description: 'Adjust to indicator present when logged out')
+    choice(name: 'SBOM_GATE_SEVERITY', choices: ['CRITICAL', 'HIGH,CRITICAL'], description: 'SBOM security gate: severities that trip the gate')
+    choice(name: 'SBOM_GATE_MODE', choices: ['warn', 'block'], description: 'warn = build UNSTABLE, block = build FAILURE when the gate trips')
+  }
+
+  environment {
+    QA_BASE_URL            = "${params.QA_BASE_URL}"
+    ZAP_LOGIN_URL          = "${params.ZAP_LOGIN_URL}"
+    ZAP_LOGIN_REQUEST_URL  = "${params.ZAP_LOGIN_REQUEST_URL}"
+    ZAP_LOGIN_REQUEST_BODY = "${params.ZAP_LOGIN_REQUEST_BODY}"
+    ZAP_LOGGED_IN_REGEX    = "${params.ZAP_LOGGED_IN_REGEX}"
+    ZAP_LOGGED_OUT_REGEX   = "${params.ZAP_LOGGED_OUT_REGEX}"
+    SBOM_GATE_SEVERITY     = "${params.SBOM_GATE_SEVERITY}"
+
+    REPORT_ROOT  = '/var/www/html/devsecops-reports'
+    REPORT_DIR   = "/var/www/html/devsecops-reports/${BUILD_NUMBER}"
+    ZAP_HOME     = '/opt/zaproxy'
+    ZAP_PORT     = '8091'
+    TRIVY_BIN    = '/usr/bin/trivy'
+    SYFT_BIN     = '/usr/bin/syft'
+    SBOM_NAME    = 'dfos-qa-server'
+  }
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    skipDefaultCheckout(true)
+    timeout(time: 120, unit: 'MINUTES')
+  }
+
+  stages {
+
+    // --------------------------------------------------
+    // 1. GIT CHECKOUT
+    // --------------------------------------------------
+    stage('Git Checkout') {
+      steps {
+        deleteDir()
+        git branch: 'main', credentialsId: 'dfos', url: 'https://github.com/nrvdesignxdfos/qa-server.git'
+        sh '''
+          set -eu
+          SRC=/opt/dfos/composer.lock
+          DEST="$WORKSPACE/composer.lock"
+          test -r "$SRC" || { echo "$SRC not found or not readable by $(whoami)."; exit 1; }
+          cp -f "$SRC" "$DEST"
+          chmod 644 "$DEST"
+          ls -l "$DEST"
+        '''
+      }
+    }
+
+    // --------------------------------------------------
+    // 2. VALIDATE TARGET, TOOLS, PREPARE REPORT DIR
+    // --------------------------------------------------
+    stage('Prepare Reports & Validate') {
+      steps {
+        sh '''
+          set -eu
+
+          case "$QA_BASE_URL" in
+            https://devn.dfos.co/dev-dfos/new-version|https://devn.dfos.co/dev-dfos/new-version/login/) ;;
+            *) echo "Only https://devn.dfos.co/dev-dfos/new-version/login is permitted"; exit 1 ;;
+          esac
+
+          mkdir -p "$REPORT_ROOT"
+          rm -rf "$REPORT_DIR"
+          mkdir -p "$REPORT_DIR"
+          test -w "$REPORT_DIR" || {
+            echo "Jenkins cannot write to $REPORT_DIR. Grant the Jenkins user write access to $REPORT_ROOT."
+            exit 1
+          }
+
+          echo "Build: $BUILD_NUMBER" > "$REPORT_DIR/build-info.txt"
+          echo "Commit: $(git rev-parse HEAD)" >> "$REPORT_DIR/build-info.txt"
+          echo "QA URL: $QA_BASE_URL" >> "$REPORT_DIR/build-info.txt"
+
+          command -v gitleaks
+          command -v python3
+          python3 -c "import yaml"
+          command -v ss
+          command -v "$TRIVY_BIN"
+          "$TRIVY_BIN" --version | head -n 1
+          command -v "$SYFT_BIN"
+          "$SYFT_BIN" version | head -n 1
+          test -x "$ZAP_HOME/zap.sh"
+
+          if ss -lnt | grep -q ":${ZAP_PORT} "; then
+            echo "ZAP port ${ZAP_PORT} is already in use."
+            exit 1
+          fi
+
+          echo "All required tools verified. ZAP port ${ZAP_PORT} is available."
+        '''
+      }
+    }
+
+    // --------------------------------------------------
+    // 3. PARALLEL SECURITY SCANNING
+    // --------------------------------------------------
+    stage('Parallel Security Scanning') {
+      parallel {
+
+        stage('Gitleaks - Secret Scanning') {
+          steps {
+            sh '''
+              set +e
+              gitleaks detect \
+                --source . \
+                --no-git \
+                --report-format json \
+                --report-path "$REPORT_DIR/gitleaks-report.json" \
+                --redact \
+                --exit-code 0
+
+              if [ ! -f "$REPORT_DIR/gitleaks-report.json" ]; then
+                echo "Gitleaks report missing."
+                echo "[]" > "$REPORT_DIR/gitleaks-report.json"
+                exit 2
+              fi
+              echo "Gitleaks scan complete."
+            '''
+          }
+        }
+
+        stage('OWASP ZAP - Authenticated DAST') {
+          steps {
+            withCredentials([
+              string(credentialsId: 'ZAP_DEVN_USER', variable: 'ZAP_USER'),
+              string(credentialsId: 'ZAP_DEVN_PASS', variable: 'ZAP_PASSWORD')
+            ]) {
+              sh '''
+                set -eu
+                python3 - <<'PYPLAN'
+import os, yaml
+r=os.environ['REPORT_DIR']
+plan={'env':{'contexts':[{
+ 'name':'DFOS-QA-Authenticated','urls':[os.environ['QA_BASE_URL']],
+ 'includePaths':[os.environ['QA_BASE_URL'].rstrip('/')+'.*'],
+ 'authentication':{'method':'form','parameters':{
+   'loginPageUrl':os.environ['ZAP_LOGIN_URL'],
+   'loginRequestUrl':os.environ['ZAP_LOGIN_REQUEST_URL'],
+   'loginRequestBody':os.environ['ZAP_LOGIN_REQUEST_BODY']},
+   'verification':{'method':'response','loggedInRegex':os.environ['ZAP_LOGGED_IN_REGEX'],'loggedOutRegex':os.environ['ZAP_LOGGED_OUT_REGEX']}},
+ 'sessionManagement':{'method':'cookie','parameters':{}},
+ 'users':[{'name':'qa-user','credentials':{'username':os.environ['ZAP_USER'],'password':os.environ['ZAP_PASSWORD']}}]
+}]},'jobs':[
+ {'type':'spider','parameters':{'context':'DFOS-QA-Authenticated','user':'qa-user','maxDuration':10,'maxDepth':6}},
+ {'type':'spiderAjax','parameters':{'context':'DFOS-QA-Authenticated','user':'qa-user','browserId':'firefox-headless','maxDuration':10,'inScopeOnly':True}},
+ {'type':'passiveScan-wait','parameters':{'maxDuration':5}},
+ {'type':'activeScan','parameters':{'context':'DFOS-QA-Authenticated','user':'qa-user','policy':'Pen Test','maxRuleDurationInMins':5,'maxScanDurationInMins':30}},
+ {'type':'report','parameters':{'template':'traditional-json','reportDir':r,'reportFile':'zap-dast-report.json','reportTitle':'DFOS QA Authenticated DAST','reportDescription':'Authenticated ZAP DAST scan'}},
+ {'type':'report','parameters':{'template':'traditional-html','reportDir':r,'reportFile':'zap-dast-report.html','reportTitle':'DFOS QA Authenticated DAST','reportDescription':'Authenticated ZAP DAST scan'}}]}
+with open(os.path.join(r,'zap-plan.yaml'),'w') as f: yaml.safe_dump(plan,f,sort_keys=False)
+PYPLAN
+                "$ZAP_HOME/zap.sh" -cmd -port "$ZAP_PORT" -autorun "$REPORT_DIR/zap-plan.yaml" > "$REPORT_DIR/zap-console.log" 2>&1 || true
+                test -s "$REPORT_DIR/zap-dast-report.json" || echo '{"site":[]}' > "$REPORT_DIR/zap-dast-report.json"
+                # Plan contains credentials; never publish/archive it.
+                rm -f "$REPORT_DIR/zap-plan.yaml"
+                echo "OWASP ZAP authenticated scan complete."
+              '''
+            }
+          }
+        }
+
+        stage('Trivy - Filesystem Scan + SBOM') {
+          steps {
+            sh '''
+              set +e
+
+              "$TRIVY_BIN" fs \
+                --scanners vuln,misconfig,secret \
+                --severity HIGH,CRITICAL \
+                --skip-dirs .git --skip-dirs vendor --skip-dirs node_modules \
+                --skip-dirs devsecops-reports --skip-dirs reports \
+                --timeout 15m \
+                --format json \
+                --output "$REPORT_DIR/trivy-report.json" \
+                .
+
+              "$TRIVY_BIN" fs \
+                --scanners vuln,misconfig,secret \
+                --severity HIGH,CRITICAL \
+                --skip-dirs .git --skip-dirs vendor --skip-dirs node_modules \
+                --skip-dirs devsecops-reports --skip-dirs reports \
+                --timeout 15m \
+                --format template --template "@contrib/html.tpl" \
+                --output "$REPORT_DIR/trivy-native.html" \
+                . 2>/dev/null || true
+
+              "$TRIVY_BIN" fs \
+                --format cyclonedx \
+                --skip-dirs .git --skip-dirs vendor --skip-dirs node_modules \
+                --skip-dirs devsecops-reports --skip-dirs reports \
+                --timeout 15m \
+                --output "$REPORT_DIR/trivy-sbom.cdx.json" \
+                .
+
+              echo "Trivy scan and Trivy SBOM complete."
+            '''
+          }
+        }
+
+        stage('Syft - SBOM Generation') {
+          steps {
+            sh '''
+              set +e
+              "$SYFT_BIN" dir:. \
+                --exclude ./.git --exclude ./vendor --exclude ./node_modules \
+                --exclude ./devsecops-reports --exclude ./reports \
+                --source-name "$SBOM_NAME" \
+                --source-version "$BUILD_NUMBER" \
+                -o cyclonedx-json="$REPORT_DIR/syft-sbom.cdx.json" \
+                -o table="$REPORT_DIR/syft-packages.txt"
+              echo "Syft SBOM complete."
+            '''
+          }
+        }
+      }
+    }
+
+    // --------------------------------------------------
+    // 4. TRIVY VULNERABILITY SCAN AGAINST BOTH SBOMs
+    // --------------------------------------------------
+    stage('SBOM Vulnerability Scan') {
+      steps {
+        sh '''
+          set +e
+          for SRC in trivy syft; do
+            SBOM_FILE="$REPORT_DIR/${SRC}-sbom.cdx.json"
+            if [ ! -s "$SBOM_FILE" ]; then
+              echo "$SBOM_FILE missing or empty; skipping."
+              continue
+            fi
+
+            "$TRIVY_BIN" sbom \
+              --scanners vuln \
+              --format json \
+              --output "$REPORT_DIR/${SRC}-sbom-vulnerabilities.json" \
+              "$SBOM_FILE"
+            echo "Trivy scan of ${SRC} SBOM exit code: $?"
+
+            "$TRIVY_BIN" convert \
+              --format table \
+              --output "$REPORT_DIR/${SRC}-sbom-vulnerabilities.txt" \
+              "$REPORT_DIR/${SRC}-sbom-vulnerabilities.json"
+          done
+          exit 0
+        '''
+      }
+    }
+
+    // --------------------------------------------------
+    // 5. SBOM SECURITY GATE
+    // --------------------------------------------------
+    stage('SBOM Security Gate') {
+      steps {
+        script {
+          def gateResult = (params.SBOM_GATE_MODE == 'block') ? 'FAILURE' : 'UNSTABLE'
+          catchError(buildResult: gateResult, stageResult: gateResult) {
+            sh '''
+              set +e
+              GATE_SEV="${SBOM_GATE_SEVERITY:-CRITICAL}"
+              SBOM_FILE="$REPORT_DIR/trivy-sbom.cdx.json"
+              STATUS_FILE="$REPORT_DIR/sbom-gate-status.txt"
+
+              if [ ! -s "$SBOM_FILE" ]; then
+                echo "SKIPPED - Trivy SBOM was not generated" > "$STATUS_FILE"
+                echo "Gate skipped: $SBOM_FILE missing."
+                exit 0
+              fi
+
+              # Accepted risks can be listed by CVE ID in .trivyignore at the repo root.
+              "$TRIVY_BIN" sbom \
+                --scanners vuln \
+                --severity "$GATE_SEV" \
+                --exit-code 3 \
+                --format table \
+                --output "$REPORT_DIR/sbom-gate.txt" \
+                "$SBOM_FILE"
+              RC=$?
+
+              cat "$REPORT_DIR/sbom-gate.txt" 2>/dev/null
+
+              case "$RC" in
+                0) echo "PASSED - no $GATE_SEV vulnerabilities" > "$STATUS_FILE" ;;
+                3) echo "FAILED - $GATE_SEV vulnerabilities found" > "$STATUS_FILE" ;;
+                *) echo "ERROR - Trivy exited with code $RC" > "$STATUS_FILE" ;;
+              esac
+
+              cat "$STATUS_FILE"
+              exit $RC
+            '''
+          }
+        }
+      }
+    }
+
+    // --------------------------------------------------
+    // 6. EPSS / CISA KEV (CVEs from ZAP + Trivy + SBOM scans)
+    // --------------------------------------------------
+    stage('EPSS / CISA KEV Analysis') {
+      steps {
+        sh '''
+          set +e
+          python3 - "$REPORT_DIR" <<'PYEPSS'
+import json,sys,re,csv,urllib.request,urllib.parse
+from pathlib import Path
+out=Path(sys.argv[1])
+sources=['zap-dast-report.json','trivy-report.json','trivy-sbom-vulnerabilities.json','syft-sbom-vulnerabilities.json']
+text=''
+for s in sources:
+ try: text+=(out/s).read_text()
+ except Exception as e: print('Skipping',s,':',e)
+cves=sorted(set(c.upper() for c in re.findall(r'CVE-[0-9]{4}-[0-9]{4,}',text,re.I)))
+kev=set(); epss={}; warnings=[]
+try:
+ req=urllib.request.Request('https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',headers={'User-Agent':'Jenkins-ZAP-EPSS-KEV/1.0'})
+ with urllib.request.urlopen(req,timeout=30) as r: kd=json.load(r)
+ kev={x.get('cveID') for x in kd.get('vulnerabilities',[]) if x.get('cveID')}
+except Exception as e: warnings.append('CISA KEV fetch failed: '+str(e))
+for i in range(0,len(cves),100):
+ chunk=cves[i:i+100]
+ try:
+  url='https://api.first.org/data/v1/epss?cve='+urllib.parse.quote(','.join(chunk),safe=',')
+  req=urllib.request.Request(url,headers={'User-Agent':'Jenkins-ZAP-EPSS-KEV/1.0'})
+  with urllib.request.urlopen(req,timeout=30) as r: payload=json.load(r)
+  for x in payload.get('data',[]): epss[x['cve']]=float(x['epss'])
+ except Exception as e: warnings.append(f'EPSS batch failed: {e}')
+rows=[]
+for cve in cves:
+ score=epss.get(cve); hit=cve in kev
+ risk='CRITICAL - CISA KEV' if hit else ('HIGH - EPSS >= 20%' if score is not None and score>=.20 else ('MEDIUM - EPSS >= 5%' if score is not None and score>=.05 else ('LOW - EPSS < 5%' if score is not None else 'UNKNOWN - EPSS unavailable')))
+ rows.append({'CVE':cve,'EPSS_Score':score,'EPSS_Percent':round(score*100,2) if score is not None else None,'CISA_KEV':hit,'Risk':risk})
+rows.sort(key=lambda x:(not x['CISA_KEV'],-(x['EPSS_Score'] or 0),x['CVE']))
+obj={'source':'CVE references found in ZAP, Trivy and SBOM reports','total_cves':len(cves),'kev_count':sum(x['CISA_KEV'] for x in rows),'epss_available':sum(x['EPSS_Score'] is not None for x in rows),'warnings':warnings,'findings':rows}
+(out/'epss-kev-report.json').write_text(json.dumps(obj,indent=2))
+with (out/'epss-kev-report.csv').open('w',newline='') as f:
+ w=csv.DictWriter(f,fieldnames=['CVE','EPSS_Score','EPSS_Percent','CISA_KEV','Risk']);w.writeheader();w.writerows(rows)
+with (out/'epss-kev-report.txt').open('w') as f:
+ f.write(f'Total CVEs: {len(cves)} | KEV: {obj["kev_count"]} | EPSS available: {obj["epss_available"]}\\n')
+ if not rows: f.write('No CVE IDs found. This is not proof of no vulnerabilities.\\n')
+ for x in rows:f.write(f'{x["CVE"]} | EPSS {x["EPSS_Percent"]}% | KEV {x["CISA_KEV"]} | {x["Risk"]}\\n')
+ for w in warnings:f.write('WARNING: '+w+'\\n')
+PYEPSS
+        '''
+      }
+    }
+
+    // --------------------------------------------------
+    // 7. HTML DASHBOARD
+    // --------------------------------------------------
+    stage('Convert to HTML Dashboard') {
+      steps {
+        sh '''
+          set -eu
+          mkdir -p "$REPORT_DIR"
+
+          python3 - "$REPORT_DIR" "$BUILD_NUMBER" "$QA_BASE_URL" <<'PYHTML'
+import json, sys, html, re
+from pathlib import Path
+from datetime import datetime
+
+rd = Path(sys.argv[1])
+build = sys.argv[2]
+target = sys.argv[3]
+
+def load_json(name, default):
+    try:
+        return json.loads((rd / name).read_text())
+    except Exception:
+        return default
+
+def read_text(name, default="N/A"):
+    try:
+        return (rd / name).read_text().strip() or default
+    except Exception:
+        return default
+
+zap = load_json("zap-dast-report.json", {})
+eps = load_json("epss-kev-report.json", {
+    "total_cves": 0, "kev_count": 0, "epss_available": 0,
+    "warnings": ["EPSS/KEV report unavailable"], "findings": []
+})
+gitleaks = load_json("gitleaks-report.json", [])
+trivy = load_json("trivy-report.json", {})
+
+gitleaks_count = len(gitleaks) if isinstance(gitleaks, list) else 0
+trivy_vulns = trivy_misconf = trivy_secrets = 0
+if isinstance(trivy, dict):
+    for res in trivy.get("Results", []) or []:
+        trivy_vulns += len(res.get("Vulnerabilities") or [])
+        trivy_misconf += len(res.get("Misconfigurations") or [])
+        trivy_secrets += len(res.get("Secrets") or [])
+trivy_total = trivy_vulns + trivy_misconf + trivy_secrets
+gate_status = read_text("sbom-gate-status.txt")
+
+def esc(value):
+    return html.escape(str(value or ""), quote=True)
+
+def severity(alert):
+    risk = str(alert.get("riskdesc", "Informational")).upper()
+    if "CRITICAL" in risk: return "CRITICAL"
+    if "HIGH" in risk: return "HIGH"
+    if "MEDIUM" in risk: return "MEDIUM"
+    if "LOW" in risk: return "LOW"
+    return "INFO"
+
+sites = zap.get("site", []) if isinstance(zap, dict) else []
+alerts = []
+for site in sites:
+    alerts.extend(site.get("alerts", []))
+
+risk_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+alerts.sort(key=lambda a: risk_order.get(severity(a), 5))
+counts = {r: 0 for r in risk_order}
+for a in alerts:
+    counts[severity(a)] += 1
+instances_total = sum(int(a.get("count", 0) or 0) for a in alerts)
+
+max_count = max(counts.values()) or 1
+risk_bars = ""
+for risk in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+    value = counts[risk]
+    width = int(value / max_count * 100) if value else 0
+    risk_bars += f"""<div class="risk-row"><div class="risk-label">{risk}</div><div class="risk-track"><div class="risk-fill {risk.lower()}" style="width:{width}%"></div></div><div class="risk-number">{value}</div></div>"""
+
+finding_html = ""
+for alert in alerts:
+    risk = severity(alert)
+    instances = alert.get("instances", [])
+    instance_html = ""
+    for inst in instances:
+        instance_html += f"""<tr><td>{esc(inst.get("method", "N/A"))}</td><td class="url-cell">{esc(inst.get("uri", "N/A"))}</td><td>{esc(inst.get("param", "N/A"))}</td><td class="evidence">{esc(inst.get("attack", "N/A"))}</td><td class="evidence">{esc(inst.get("evidence", "N/A"))}</td><td>{esc(inst.get("otherinfo", "N/A"))}</td></tr>"""
+    if not instance_html:
+        instance_html = '<tr><td colspan="6">No individual instance details available in ZAP JSON.</td></tr>'
+    finding_html += f"""<div class="finding-card" data-risk="{risk}"><div class="finding-head"><div><span class="risk-badge {risk.lower()}">{risk}</span><h3>{esc(alert.get("name", "Unnamed Alert"))}</h3></div><div class="finding-meta"><span>Instances: <b>{esc(alert.get("count", len(instances)))}</b></span><span>Confidence: <b>{esc(alert.get("confidence", "N/A"))}</b></span><span>CWE: <b>{esc(alert.get("cweid", "N/A"))}</b></span><span>WASC: <b>{esc(alert.get("wascid", "N/A"))}</b></span></div></div><details><summary>View finding details, affected endpoints and remediation</summary><div class="finding-content"><h4>Description</h4><div class="detail-text">{esc(alert.get("description", "No description available"))}</div><h4>Recommended Solution</h4><div class="solution">{esc(alert.get("solution", "No solution provided"))}</div><h4>Affected Instances</h4><div class="table-wrap"><table><thead><tr><th>Method</th><th>URL</th><th>Parameter</th><th>Attack</th><th>Evidence</th><th>Other Info</th></tr></thead><tbody>{instance_html}</tbody></table></div><h4>References</h4><div class="detail-text">{esc(alert.get("reference", "No references provided."))}</div></div></details></div>"""
+if not finding_html:
+    finding_html = '<div class="empty-state">No ZAP alerts found, or report unavailable. This is not proof that the application is vulnerability-free.</div>'
+
+cve_html = ""
+for item in eps.get("findings", []):
+    cve = str(item.get("CVE", "N/A"))
+    score = item.get("EPSS_Percent")
+    score_text = f"{score}%" if score is not None else "N/A"
+    kev = bool(item.get("CISA_KEV", False))
+    risk = esc(item.get("Risk", "UNKNOWN"))
+    cve_link = f'<a href="https://nvd.nist.gov/vuln/detail/{esc(cve)}" target="_blank" rel="noopener">{esc(cve)}</a>' if re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve) else esc(cve)
+    cve_html += f'<tr><td>{cve_link}</td><td><strong>{esc(score_text)}</strong></td><td><span class="kev-badge {"kev-yes" if kev else "kev-no"}">{"YES" if kev else "NO"}</span></td><td>{risk}</td></tr>'
+if not cve_html:
+    cve_html = '<tr><td colspan="4">No CVE IDs extracted. EPSS/KEV cannot score non-CVE alerts; this is not a clean scan.</td></tr>'
+
+remediation_html = ""
+for alert in alerts:
+    risk = severity(alert)
+    remediation_html += f'<tr><td><span class="risk-badge {risk.lower()}">{risk}</span></td><td>{esc(alert.get("name", "Unnamed finding"))}</td><td>{esc(alert.get("count", 0))}</td><td>{esc(alert.get("solution", "Review manually"))}</td><td><select class="status-select"><option>Open</option><option>In Progress</option><option>Fixed</option><option>Accepted Risk</option><option>False Positive</option></select></td></tr>'
+if not remediation_html:
+    remediation_html = '<tr><td colspan="5">No remediation items available.</td></tr>'
+
+warnings = eps.get("warnings", [])
+warning_html = '<div class="warning-panel"><ul>' + ''.join(f'<li>{esc(w)}</li>' for w in warnings) + '</ul></div>' if warnings else '<div class="panel muted">No EPSS/KEV fetch warnings were reported.</div>'
+scan_time = datetime.now().astimezone().strftime("%d %b %Y, %I:%M:%S %p %Z")
+
+gate_class = "kev-no" if gate_status.upper().startswith("PASSED") else "kev-yes"
+scanners_html = (
+    f'<tr><td>Gitleaks (Secrets)</td><td><strong>{gitleaks_count}</strong></td><td><a href="gitleaks-report.json">gitleaks-report.json</a></td></tr>'
+    f'<tr><td>Trivy FS (HIGH/CRITICAL)</td><td><strong>{trivy_total}</strong> (vuln {trivy_vulns}, misconfig {trivy_misconf}, secret {trivy_secrets})</td><td><a href="trivy-native.html">trivy-native.html</a> | <a href="trivy-report.json">trivy-report.json</a></td></tr>'
+    f'<tr><td>SBOM (Trivy / Syft)</td><td>-</td><td><a href="trivy-sbom.cdx.json">trivy-sbom</a> | <a href="syft-sbom.cdx.json">syft-sbom</a> | <a href="syft-packages.txt">syft-packages</a> | <a href="trivy-sbom-vulnerabilities.txt">trivy-sbom-vulns</a> | <a href="syft-sbom-vulnerabilities.txt">syft-sbom-vulns</a></td></tr>'
+    f'<tr><td>SBOM Security Gate</td><td><span class="kev-badge {gate_class}">{esc(gate_status)}</span></td><td><a href="sbom-gate.txt">sbom-gate.txt</a></td></tr>'
+)
+
+page = r"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DFOS Security Dashboard - Build __BUILD__</title><style>
+:root{--bg:#0b1120;--panel:#121c2d;--panel2:#182438;--border:#25364e;--text:#e5edf8;--muted:#94a9c5}*{box-sizing:border-box}body{margin:0;font:15px/1.6 Inter,Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--text)}.container{max-width:1500px;margin:auto;padding:28px}.header{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:24px}.logo{font-size:13px;font-weight:700;color:#60a5fa;letter-spacing:2px}h1{margin:8px 0;font-size:30px}.subtitle,.muted{color:var(--muted);overflow-wrap:anywhere}.header-actions{display:flex;gap:10px;flex-wrap:wrap}.btn{display:inline-block;padding:10px 14px;border-radius:8px;text-decoration:none;color:white;background:#2563eb;border:0;cursor:pointer}.btn.secondary{background:#25364d}.section{margin-top:30px}.section-title{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}.section-title h2{margin:0;font-size:21px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-top:22px}.card{background:var(--panel);border:1px solid var(--border);padding:20px;border-radius:13px}.card-label{color:var(--muted);font-size:13px}.card-value{font-size:32px;font-weight:750;margin:8px 0}.card-description{font-size:12px;color:var(--muted)}.card.critical{border-left:4px solid #dc2626}.card.high{border-left:4px solid #ef4444}.card.medium{border-left:4px solid #f59e0b}.card.low{border-left:4px solid #22c55e}.card.info{border-left:4px solid #3b82f6}.panel{background:var(--panel);border:1px solid var(--border);border-radius:13px;padding:20px}.risk-row{display:grid;grid-template-columns:100px 1fr 50px;align-items:center;gap:12px;margin:12px 0}.risk-label{font-size:13px;font-weight:700}.risk-track{height:12px;border-radius:20px;background:#243349;overflow:hidden}.risk-fill{height:100%;border-radius:20px}.risk-fill.critical,.risk-fill.high{background:#ef4444}.risk-fill.medium{background:#f59e0b}.risk-fill.low{background:#22c55e}.risk-fill.info{background:#3b82f6}.risk-number{text-align:right;font-weight:700}.finding-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px;overflow:hidden}.finding-head{padding:18px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.finding-head h3{margin:10px 0 0}.finding-meta{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:13px}.risk-badge{display:inline-block;padding:4px 9px;border-radius:6px;font-size:11px;font-weight:800}.risk-badge.critical,.risk-badge.high{background:#7f1d1d;color:#fecaca}.risk-badge.medium{background:#78350f;color:#fde68a}.risk-badge.low{background:#14532d;color:#bbf7d0}.risk-badge.info{background:#1e3a8a;color:#bfdbfe}details{border-top:1px solid var(--border)}summary{cursor:pointer;padding:14px 18px;background:var(--panel2);color:#b8d5ff}.finding-content{padding:18px}.finding-content h4{margin:18px 0 8px}.detail-text,.solution{background:#0d1727;border:1px solid var(--border);border-radius:8px;padding:13px;white-space:pre-wrap;overflow-wrap:anywhere}.solution{border-left:3px solid #22c55e}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;background:var(--panel)}th,td{padding:12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--border)}th{background:var(--panel2);color:#c4d8f4;font-size:12px;text-transform:uppercase}td{font-size:13px}.url-cell{min-width:280px;overflow-wrap:anywhere}.evidence{min-width:150px;overflow-wrap:anywhere}a{color:#7db7ff}.kev-badge{padding:5px 9px;border-radius:6px;font-weight:800;font-size:11px}.kev-yes{background:#7f1d1d;color:#fecaca}.kev-no{background:#14532d;color:#bbf7d0}.filter-bar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}.filter-bar input,.filter-bar select{padding:11px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text)}.filter-bar input{flex:1;min-width:240px}.status-select{padding:7px;border-radius:6px;background:#182438;color:white;border:1px solid var(--border)}.empty-state{background:var(--panel);border:1px dashed var(--border);padding:24px;color:var(--muted);border-radius:12px}.warning-panel{background:#2a2113;border:1px solid #80531a;color:#fde68a;border-radius:12px;padding:18px}.footer{margin-top:40px;border-top:1px solid var(--border);padding:20px 0;color:var(--muted);font-size:12px}.metadata-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.metadata-item{background:var(--panel2);padding:14px;border-radius:8px;border:1px solid var(--border)}.metadata-item small{display:block;color:var(--muted)}.metadata-item strong{overflow-wrap:anywhere}@media print{body{background:white;color:#111}.container{max-width:100%}.panel,.card,.finding-card{background:white;color:black;border-color:#ddd}.header-actions,.filter-bar{display:none}details[open]{display:block}}
+</style></head><body><div class="container">
+<header class="header"><div><div class="logo">DFOS • DEVSECOPS</div><h1>Security Assessment Dashboard</h1><div class="subtitle">DevSecOps Report (Secrets + SCA + SBOM + Authenticated DAST) • Build #__BUILD__</div><div class="subtitle">Target: __TARGET__</div></div><div class="header-actions"><button class="btn" onclick="window.print()">Export / Print PDF</button><a class="btn secondary" href="zap-dast-report.html">Native ZAP Report</a><a class="btn secondary" href="zap-dast-report.json">JSON</a></div></header>
+<section class="cards"><div class="card"><div class="card-label">Total ZAP Alert Types</div><div class="card-value">__TOTAL_ALERTS__</div><div class="card-description">Unique ZAP alert types</div></div><div class="card critical"><div class="card-label">Critical</div><div class="card-value">__CRITICAL__</div><div class="card-description">Critical alert types</div></div><div class="card high"><div class="card-label">High</div><div class="card-value">__HIGH__</div><div class="card-description">High-risk alert types</div></div><div class="card medium"><div class="card-label">Medium</div><div class="card-value">__MEDIUM__</div><div class="card-description">Medium-risk alert types</div></div><div class="card low"><div class="card-label">Low</div><div class="card-value">__LOW__</div><div class="card-description">Low-risk alert types</div></div><div class="card info"><div class="card-label">Informational</div><div class="card-value">__INFO__</div><div class="card-description">Informational alert types</div></div><div class="card"><div class="card-label">Affected Instances</div><div class="card-value">__INSTANCES__</div><div class="card-description">Instances reported by ZAP</div></div><div class="card high"><div class="card-label">CISA KEV</div><div class="card-value">__KEV__</div><div class="card-description">Known exploited CVE matches</div></div><div class="card high"><div class="card-label">Gitleaks</div><div class="card-value">__GITLEAKS__</div><div class="card-description">Secret findings</div></div><div class="card medium"><div class="card-label">Trivy FS</div><div class="card-value">__TRIVY__</div><div class="card-description">HIGH/CRITICAL findings</div></div></section>
+<section class="section"><div class="section-title"><h2>Other Scanners &amp; SBOM Gate</h2><span class="muted">Gitleaks, Trivy, Syft</span></div><div class="panel"><div class="table-wrap"><table><thead><tr><th>Scanner</th><th>Result</th><th>Reports</th></tr></thead><tbody>__SCANNERS__</tbody></table></div></div></section>
+<section class="section"><div class="section-title"><h2>Risk Distribution</h2><span class="muted">Based on ZAP alert risk categories</span></div><div class="panel">__RISK_BARS__</div></section>
+<section class="section"><div class="section-title"><h2>Vulnerability Findings (ZAP)</h2><span class="muted">Search and filter all reported alerts</span></div><div class="filter-bar"><input id="searchInput" type="text" placeholder="Search alert, URL, parameter, evidence, solution..." oninput="filterFindings()"><select id="riskFilter" onchange="filterFindings()"><option value="ALL">All Risk Levels</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="MEDIUM">Medium</option><option value="LOW">Low</option><option value="INFO">Informational</option></select></div><div id="findingContainer">__FINDINGS__</div></section>
+<section class="section"><div class="section-title"><h2>EPSS &amp; CISA Known Exploited Vulnerabilities</h2><span class="muted">CVE-based enrichment (ZAP + Trivy + SBOM)</span></div><div class="panel"><p class="muted">EPSS is an estimated exploitation probability model. CISA KEV indicates a CVE listed in the Known Exploited Vulnerabilities catalog; neither independently proves exploitability in this application.</p><div class="table-wrap"><table><thead><tr><th>CVE</th><th>EPSS Score</th><th>CISA KEV</th><th>Risk Classification</th></tr></thead><tbody>__EPSS_ROWS__</tbody></table></div><p class="muted">Total CVEs: __TOTAL_CVES__ | EPSS available: __EPSS_AVAILABLE__ | KEV: __KEV__</p><div class="header-actions"><a class="btn secondary" href="epss-kev-report.csv">Download CSV</a><a class="btn secondary" href="epss-kev-report.json">Download EPSS JSON</a><a class="btn secondary" href="epss-kev-report.txt">Download EPSS TXT</a></div></div></section>
+<section class="section"><div class="section-title"><h2>Remediation Tracker</h2><span class="muted">Status controls are browser-local and not persisted</span></div><div class="table-wrap"><table><thead><tr><th>Risk</th><th>Finding</th><th>Instances</th><th>Recommended Remediation</th><th>Status</th></tr></thead><tbody>__REMEDIATION_ROWS__</tbody></table></div></section>
+<section class="section"><div class="section-title"><h2>Scan Information</h2></div><div class="panel metadata-grid"><div class="metadata-item"><small>Build Number</small><strong>#__BUILD__</strong></div><div class="metadata-item"><small>Target Application</small><strong>__TARGET__</strong></div><div class="metadata-item"><small>Report Generated</small><strong>__SCAN_TIME__</strong></div><div class="metadata-item"><small>Scanners</small><strong>Gitleaks, Trivy, Syft, OWASP ZAP</strong></div><div class="metadata-item"><small>DAST Type</small><strong>Authenticated</strong></div><div class="metadata-item"><small>Scope</small><strong>Configured QA Target</strong></div></div></section>
+<section class="section"><div class="section-title"><h2>Warnings &amp; Analysis Limitations</h2></div>__WARNINGS__</section>
+<section class="section"><div class="section-title"><h2>Report Files</h2></div><div class="panel"><ul><li><a href="zap-dast-report.html">ZAP Native HTML Report</a></li><li><a href="zap-dast-report.json">ZAP JSON Report</a></li><li><a href="epss-kev-report.csv">EPSS / KEV CSV</a></li><li><a href="epss-kev-report.json">EPSS / KEV JSON</a></li><li><a href="epss-kev-report.txt">EPSS / KEV Text</a></li><li><a href="zap-console.log">ZAP Console Log</a></li><li><a href="build-info.txt">Build Info</a></li></ul></div></section>
+<footer class="footer">DFOS DevSecOps Security Dashboard • Automatically generated by Jenkins<br>Findings should be manually validated before final risk acceptance or remediation decisions.</footer></div>
+<script>function filterFindings(){const search=document.getElementById('searchInput').value.toLowerCase();const risk=document.getElementById('riskFilter').value;document.querySelectorAll('.finding-card').forEach(card=>{const matchSearch=card.innerText.toLowerCase().includes(search);const matchRisk=risk==='ALL'||card.getAttribute('data-risk')===risk;card.style.display=(matchSearch&&matchRisk)?'':'none';});}</script></body></html>"""
+
+replacements = {
+    "__BUILD__": esc(build), "__TARGET__": esc(target),
+    "__TOTAL_ALERTS__": str(len(alerts)), "__CRITICAL__": str(counts["CRITICAL"]),
+    "__HIGH__": str(counts["HIGH"]), "__MEDIUM__": str(counts["MEDIUM"]),
+    "__LOW__": str(counts["LOW"]), "__INFO__": str(counts["INFO"]),
+    "__INSTANCES__": str(instances_total), "__KEV__": str(eps.get("kev_count", 0)),
+    "__GITLEAKS__": str(gitleaks_count),
+    "__TRIVY__": str(trivy_total), "__SCANNERS__": scanners_html,
+    "__RISK_BARS__": risk_bars, "__FINDINGS__": finding_html,
+    "__EPSS_ROWS__": cve_html, "__TOTAL_CVES__": str(eps.get("total_cves", 0)),
+    "__EPSS_AVAILABLE__": str(eps.get("epss_available", 0)),
+    "__REMEDIATION_ROWS__": remediation_html, "__SCAN_TIME__": esc(scan_time),
+    "__WARNINGS__": warning_html
+}
+for key, value in replacements.items():
+    page = page.replace(key, value)
+
+output = rd / "index.html"
+output.write_text(page, encoding="utf-8")
+print("Dashboard generated:", output)
+print("ZAP alert types:", len(alerts), "Instances:", instances_total, "Risk counts:", counts)
+PYHTML
+          chmod -R 755 "$REPORT_DIR" || true
+          mkdir -p "$WORKSPACE/reports"
+          cp -a "$REPORT_DIR/." "$WORKSPACE/reports/"
+          ln -sfn "$REPORT_DIR" "$REPORT_ROOT/latest"
+          echo "Dashboard: $REPORT_DIR/index.html"
+        '''
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+      echo 'Report files are in the configured report directory.'
+    }
+  }
+}
